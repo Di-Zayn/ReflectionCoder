@@ -5,6 +5,7 @@ import argparse
 
 from vllm import LLM, SamplingParams
 from evalplus.data import get_human_eval_plus, get_mbpp_plus
+from vllm.lora.request import LoRARequest
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -61,21 +62,38 @@ class Humaneval:
     get_dataset_func = get_human_eval_plus
 
     @classmethod
-    def get_prompt(cls, sample):
+    def get_prompt(cls, sample, tokenizer, template):
 
-        prompt = f"<|user|><|text|>Write a complete Python function for the problem.\n\n{sample['prompt'].strip()}<|endofblock|><|endofmessage|><|assistant|><|text|>```python\n"
+        #     if using_customized_tokens:
+        #         prompt = f"<|user|><|text|>Write a complete Python function for the problem.\n\n{sample['prompt'].strip()}<|endofblock|><|endofmessage|><|assistant|><|text|>```python\n"
+        #     else:
+        #         prompt = f"<|user|><|text|>Write a complete Python function for the problem.\n\n{sample['prompt'].strip()}<|assistant|><|text|>```python\n"
+        #         # prompt = f"<｜begin▁of▁sentence｜>You are an AI programming assistant, utilizing the Deepseek Coder model, developed by Deepseek Company, and you only answer questions related to computer science. For politically sensitive questions, security and privacy issues, and other non-computer science questions, you will refuse to answer\n### Instruction:\nPlease implement the following Python function in a markdown style code block:\n\n```python\n{sample['prompt'].strip()}\n```\n### Response:\n"
+
+        if template == "reflection":
+            prompt = f"<|user|><|text|>Write a complete Python function for the problem.\n\n{sample['prompt'].strip()}<|endofblock|><|endofmessage|><|assistant|><|text|>```python\n"
+        elif template == "deepseek":
+            message = [
+                {"role": "user",
+                 "content": f"Please implement the following Python function in a markdown style code block:\n\n```python\n{sample['prompt']}\n```\n"}
+            ]
+            prompt = tokenizer.apply_chat_template(message, add_generation_prompt=True, tokenize=False)
 
         return prompt
 
     @classmethod
-    def test(cls, model, generate_params, result_path):
+    def test(cls, model, generate_params, result_path, template, adapter_path=None):
 
         task_ids, prompts = [], []
         for task_id, sample in cls.get_dataset_func().items():
             task_ids.append(task_id)
-            prompts.append(cls.get_prompt(sample))
-        
-        completions = model.generate(prompts, generate_params)
+            prompts.append(cls.get_prompt(sample, model.get_tokenizer(), template))
+
+        completions = model.generate(
+            prompts,
+            generate_params,
+            lora_request=LoRARequest("lora_adapter", 1, adapter_path) if adapter_path is not None else None,
+        )
 
         results = []
         for task_id, completion in zip(task_ids, completions):
@@ -93,12 +111,18 @@ class MBPP(Humaneval):
     get_dataset_func = get_mbpp_plus
     
     @classmethod
-    def get_prompt(cls, sample):
+    def get_prompt(cls, sample, tokenizer, template):
 
-        prompt = sample['prompt'].replace('"""', '').strip().split('\n')
-        prompt = f"{prompt[0]}\nYour code should satisfy the following assertion:\n```python\n{prompt[1]}\n```"
-
-        prompt = f"<|user|><|text|>{prompt}<|endofblock|><|endofmessage|><|assistant|><|text|>```python\n"
+        if template == "reflection":
+            prompt = sample['prompt'].replace('"""', '').strip().split('\n')
+            prompt = f"{prompt[0]}\nYour code should satisfy the following assertion:\n```python\n{prompt[1]}\n```"
+            prompt = f"<|user|><|text|>{prompt}<|endofblock|><|endofmessage|><|assistant|><|text|>```python\n"
+        elif template == "deepseek":
+            message = [
+                {"role": "user",
+                 "content": f"Please implement the following Python function in a markdown style code block:\n\n```python\n{sample['prompt']}\n```\n"}
+            ]
+            prompt = tokenizer.apply_chat_template(message, add_generation_prompt=True, tokenize=False)
 
         return prompt
 
@@ -106,14 +130,21 @@ class MBPP(Humaneval):
 class MultiPLE:
 
     @classmethod
-    def get_prompt(cls, sample, lang):
+    def get_prompt(cls, sample, lang, tokenizer, template):
 
-        prompt = f"<|user|><|text|>Write a complete {lang} function for the problem.\n\n{sample['prompt'].strip()}<|endofblock|><|endofmessage|><|assistant|><|text|>```{lang.lower()}\n{sample['prompt']}"
+        if template == "reflection":
+            prompt = f"<|user|><|text|>Write a complete {lang} function for the problem.\n\n{sample['prompt'].strip()}<|endofblock|><|endofmessage|><|assistant|><|text|>```{lang.lower()}\n{sample['prompt']}"
+        elif template == "deepseek":
+            message = [
+                {"role": "user",
+                 "content": f"Write a complete {lang} function for the problem.\n\n{sample['prompt']}"}
+            ]
+            prompt = tokenizer.apply_chat_template(message, add_generation_prompt=True, tokenize=False)
 
         return prompt
 
     @classmethod
-    def test(cls, model, generate_params, result_path):
+    def test(cls, model, generate_params, result_path, template, adapter_path=None):
 
         generate_params.stop += ['```']
 
@@ -126,10 +157,14 @@ class MultiPLE:
 
             prompts = []
             for test_sample in test_samples:
-                prompts.append(cls.get_prompt(test_sample, trans[lang]))
+                prompts.append(cls.get_prompt(test_sample, trans[lang], model.get_tokenizer(), template))
             print(prompts[0])
-            
-            completions = model.generate(prompts, generate_params)
+
+            completions = model.generate(
+                prompts,
+                generate_params,
+                lora_request=LoRARequest("lora_adapter", 1, adapter_path) if adapter_path is not None else None,
+            )
 
             results = []
             for sample, completion in zip(test_samples, completions):
@@ -154,22 +189,35 @@ class MultiPLE:
             
             with open(os.path.join(result_path, f'multiple_{lang}.json'), 'w') as fw:
                 json.dump(results, fw, indent=4)
-
+def init_ray(num_gpus):
+    import ray
+    if ray.is_initialized():
+        ray.shutdown()
+    ray.init(
+        num_cpus=4,
+        num_gpus=num_gpus
+    )
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
 
     parser.add_argument('-p', '--path', required=True, type=str)
+    parser.add_argument('-a', '--adapter', default=None, type=str)
+    parser.add_argument('-o', '--output_dir', required=True, type=str)
     parser.add_argument('-t', '--task', default=None, type=str, nargs='+')
+    parser.add_argument('-tem', '--template', required=True, type=str)
 
     parser.add_argument('-tp', '--tp', default=None, type=int)
 
     args = parser.parse_args()
-  
+
+    init_ray(args.tp or torch.cuda.device_count())
+
     model = LLM(
         model=args.path, 
         trust_remote_code=True, 
-        tensor_parallel_size=args.tp or torch.cuda.device_count()
+        tensor_parallel_size=args.tp or torch.cuda.device_count(),
+        enable_lora=True if args.adapter is not None else False,
     )
 
     sample_params = SamplingParams(
@@ -179,14 +227,14 @@ if __name__ == "__main__":
         spaces_between_special_tokens=False,
         stop=['<|endofblock|>', '<|endofmessage|>']
     )
-    
+
     if args.task is None:
         args.task = ["humaneval", "mbpp"]
 
     if isinstance(args.task, str):
         args.task = [args.task]
-    
-    os.makedirs(os.path.join(args.path, 'results'), exist_ok=True)
+
+    os.makedirs(os.path.join(args.output_dir, 'results'), exist_ok=True)
 
     for task in args.task:
-        TASK[task].test(model, sample_params, os.path.join(args.path, 'results'))
+        TASK[task].test(model, sample_params, os.path.join(args.output_dir, 'results'), args.template, args.adapter)

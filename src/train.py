@@ -4,7 +4,7 @@ import shutil
 import torch.distributed as dist
 
 from transformers import set_seed
-from utils.model_utils import get_model
+from utils.model_utils import get_model, get_lora_model
 from utils.trainer import CodeLLMTrainer
 
 from dataclasses import field, dataclass
@@ -90,6 +90,8 @@ def train():
     set_env(args)
 
     model, tokenizer, processor = get_model(args)
+
+    model = get_lora_model(model)
 
     train_set = tokenize_dataset(args, processor, args.train_file)
 

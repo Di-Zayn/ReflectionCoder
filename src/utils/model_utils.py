@@ -1,10 +1,15 @@
 import torch
 import deepspeed
 
+import sys
+sys.path.append("../")
+
 from utils.processor import CodeProcessor
 from transformers.tokenization_utils import AddedToken
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from transformers.integrations import is_deepspeed_zero3_enabled
+
+from peft import get_peft_model, LoraConfig
 
 def update_new_token(_input_emb, _output_emb, _tokenizer, _src_tokenizer):
     for _id in range(len(_src_tokenizer), len(_tokenizer)):
@@ -56,3 +61,50 @@ def get_model(args):
     model.set_output_embeddings(output_emb)
 
     return model, tokenizer, processor
+
+
+def get_lora_modules(model):
+
+    print(f"打印模型结构")
+    # model_vocab_size = model.get_input_embeddings().weight.size(0)
+    # tokenzier_vocab_size = len(tokenizer)
+    # print(model.get_input_embeddings().weight.size())
+    # print(f"Vocab of the base model: {model_vocab_size}")
+    # print(f"Vocab of the tokenizer: {tokenzier_vocab_size}")
+
+    for name, param in model.named_parameters():
+        print(name, param.numel(), param.requires_grad)
+
+    # import bitsandbytes
+    linear_classes = [torch.nn.Linear] # , bitsandbytes.nn.Linear4bit
+    target_modules = set()
+
+    for name, module in model.named_modules():
+        if any([isinstance(module, cls) for cls in linear_classes]):
+            parts = name.split('.')
+            target_modules.add(parts[-1])
+
+    print(f"Target modules for LoRA: {target_modules}")
+    # return list(target_modules)
+
+def get_lora_model(model):
+
+    lora_config = LoraConfig(
+        r=8,
+        lora_alpha=16,
+        target_modules=["q_proj", "v_proj"],
+        lora_dropout=0.1,
+        bias="none",
+        task_type="CAUSAL_LM"
+    )
+    # {'down_proj', 'o_proj', 'q_proj', 'k_proj', 'v_proj', 'up_proj', 'lm_head', 'gate_proj'}
+    model = get_peft_model(model, lora_config)
+
+    return model
+
+if __name__ == "__main__":
+    model_path = "/data/llmweights/codellama/CodeLlama-7b-hf"
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+    )
+    get_lora_modules(model)
